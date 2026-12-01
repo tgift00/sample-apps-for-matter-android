@@ -96,13 +96,13 @@ android {
     }
 
     buildFeatures {
-        dataBinding = true
+        // dataBinding/viewBinding disabled: unused since the Compose migration, and with
+        // AGP 8.13 they pull in Kotlin 2.2 stdlib, which the Kotlin 1.9 compiler can't read.
         compose = true
     }
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.4"
     }
-    android.buildFeatures.viewBinding = true
 
     /**
      * The productFlavors block is where you can configure multiple product flavors.
@@ -159,7 +159,6 @@ dependencies {
     implementation(libs.appcompat)
     implementation(libs.constraintlayout)
     implementation(libs.core.ktx)
-    implementation(libs.databinding.runtime)
     implementation(libs.legacy.support.v4)
     implementation(libs.preference)
 
