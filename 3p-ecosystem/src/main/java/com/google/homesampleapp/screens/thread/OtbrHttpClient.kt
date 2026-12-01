@@ -55,17 +55,20 @@ object OtbrHttpClient {
    * https://github.com/openthread/ot-br-posix/blob/main/src/rest/openapi.yaml#L215
    */
   fun createJsonCredentialsObject(newCredentials: ThreadNetworkCredentials): JSONObject {
+    // Current ot-br-posix REST API uses case-sensitive camelCase keys (see src/rest/names.hpp).
+    // Older OTBR builds used PascalCase ("ActiveDataset", "PendingTimestamp", "Delay"), which
+    // newer builds silently ignore, resulting in "400 Bad Request" (no delay timer).
     val jsonTimestamp = JSONObject()
-    jsonTimestamp.put("Seconds", System.currentTimeMillis() / 1000)
-    jsonTimestamp.put("Ticks", 0)
-    jsonTimestamp.put("Authoritative", false)
+    jsonTimestamp.put("seconds", System.currentTimeMillis() / 1000)
+    jsonTimestamp.put("ticks", 0)
+    jsonTimestamp.put("authoritative", false)
 
     val jsonQuery = JSONObject()
     jsonQuery.put(
-        "ActiveDataset", BaseEncoding.base16().encode(newCredentials.activeOperationalDataset))
-    jsonQuery.put("PendingTimestamp", jsonTimestamp)
+        "activeDataset", BaseEncoding.base16().encode(newCredentials.activeOperationalDataset))
+    jsonQuery.put("pendingTimestamp", jsonTimestamp)
     // delay of committing the pending set into active set: 10000ms
-    jsonQuery.put("Delay", 10000)
+    jsonQuery.put("delay", 10000)
 
     Timber.d(jsonQuery.toString())
 
@@ -95,7 +98,9 @@ object OtbrHttpClient {
       val urlConnection = url.openConnection() as HttpURLConnection
       var content = ""
 
-      urlConnection.connectTimeout = 1000 /* ms */
+      urlConnection.connectTimeout = 3000 /* ms */
+      // Without a read timeout, a border router that never answers leaves the UI spinning forever.
+      urlConnection.readTimeout = 10000 /* ms */
       urlConnection.setRequestProperty("Accept", acceptMimeType)
       urlConnection.setRequestProperty("User-Agent", "Mozilla/5.0")
 
@@ -110,11 +115,20 @@ object OtbrHttpClient {
       when (verb) {
         Verbs.POST,
         Verbs.PUT -> {
+          urlConnection.doOutput = true
           urlConnection.setRequestProperty("Content-Type", contentTypeMimeType)
+          val payloadBytes = postPayload.toByteArray(StandardCharsets.UTF_8)
+          urlConnection.setFixedLengthStreamingMode(payloadBytes.size)
           urlConnection.outputStream.use { outputStream ->
-            outputStream.write(postPayload.toByteArray())
+            outputStream.write(payloadBytes)
             outputStream.flush()
           }
+          // Read the response here (bounded by readTimeout) so callers get the code and body.
+          val response = urlConnection.responseCode
+          val stream =
+              if (response >= 400) urlConnection.errorStream else urlConnection.inputStream
+          content = stream?.use { String(it.readBytes(), StandardCharsets.UTF_8) } ?: ""
+          Timber.d("$verb response: $response [$content]")
         }
         Verbs.GET,
         Verbs.DELETE -> {

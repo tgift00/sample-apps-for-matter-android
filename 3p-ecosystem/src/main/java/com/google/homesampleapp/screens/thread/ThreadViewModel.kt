@@ -18,6 +18,7 @@ package com.google.homesampleapp.screens.thread
 import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.ViewModel
@@ -33,6 +34,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import timber.log.Timber
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.URL
 import javax.inject.Inject
 
@@ -160,14 +164,23 @@ class ThreadViewModel @Inject constructor() : ViewModel() {
       // Coroutine to get the Thread credentials for the ServiceInfo specified.
       viewModelScope.launch {
         try {
-          val threadNetworkCredentials =
-            getOtbrActiveThreadCredentialsProcess(actionRequest.serviceInfo!!)
+          val serviceInfo = actionRequest.serviceInfo!!
+          val threadNetworkCredentials = getOtbrActiveThreadCredentialsProcess(serviceInfo)
           if (threadNetworkCredentials == null) {
-            setActionDialogInfo(actionRequest.type, ActionState.Error)
+            setActionDialogInfoWithError(
+              actionRequest.type,
+              "Could not read the active dataset from ${serviceInfo.serviceName}."
+            )
           } else {
-            // FIXME: save otbr id...
-            val selectedThreadBorderRouterId = actionRequest.serviceInfo.attributes["id"]
+            val selectedThreadBorderRouterId = serviceInfo.attributes["id"]
             setThreadCredentialsInfo(selectedThreadBorderRouterId, threadNetworkCredentials)
+            // Mark the action as completed so the dialog stops showing the progress spinner.
+            setActionDialogInfoWithMessage(
+              actionRequest.type,
+              "Credentials retrieved from ${serviceInfo.serviceName} " +
+                  "(network \"${threadNetworkCredentials.networkName}\").\n\n" +
+                  "They are now in the Thread Credentials Working Dataset."
+            )
           }
         } catch (e: Exception) {
           setActionDialogInfoWithError(actionRequest.type, e.toString())
@@ -180,20 +193,39 @@ class ThreadViewModel @Inject constructor() : ViewModel() {
    * Gets the credentials of a sample RPi running a Thread Border Router.
    */
   private suspend fun getOtbrActiveThreadCredentialsProcess(serviceInfo: NsdServiceInfo): ThreadNetworkCredentials? {
-    val ipAddress = serviceInfo.host.hostAddress
     val response =
       OtbrHttpClient.createJsonHttpRequest(
-        URL("http://$ipAddress:$otbrPort$otbrDatasetActiveEndpoint"),
+        URL("${otbrBaseUrl(serviceInfo)}$otbrDatasetActiveEndpoint"),
         OtbrHttpClient.Verbs.GET,
         acceptMimeType = "text/plain"
       )
     return if (response.first.responseCode in OtbrHttpClient.okResponses) {
       ThreadNetworkCredentials.fromActiveOperationalDataset(
-        BaseEncoding.base16().decode(response.second)
+        BaseEncoding.base16().decode(response.second.trim().uppercase())
       )
     } else {
+      Timber.e("OTBR GET active dataset failed: responseCode [${response.first.responseCode}]")
       null
     }
+  }
+
+  /**
+   * Builds the base URL (scheme, host, port) of the OTBR REST API for a discovered border router.
+   * Prefers an IPv4 address, and wraps IPv6 addresses in brackets as required in URLs.
+   */
+  private fun otbrBaseUrl(serviceInfo: NsdServiceInfo): String {
+    val addresses: List<InetAddress> =
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        serviceInfo.hostAddresses
+      } else {
+        @Suppress("DEPRECATION") listOfNotNull(serviceInfo.host)
+      }
+    val address =
+      addresses.firstOrNull { it is Inet4Address }
+        ?: addresses.firstOrNull()
+        ?: throw IllegalStateException("No IP address resolved for ${serviceInfo.serviceName}")
+    val host = if (address is Inet6Address) "[${address.hostAddress}]" else address.hostAddress
+    return "http://$host:$otbrPort"
   }
 
   /**
@@ -224,24 +256,33 @@ class ThreadViewModel @Inject constructor() : ViewModel() {
       // Coroutine to get the Thread credentials for the ServiceInfo specified.
       viewModelScope.launch {
         try {
-          val ipAddress = actionRequest.serviceInfo!!.host.hostAddress
           val jsonQuery =
             OtbrHttpClient.createJsonCredentialsObject(threadCredentialsInfo.credentials)
           val response =
             OtbrHttpClient.createJsonHttpRequest(
-              URL("http://$ipAddress:$otbrPort$otbrDatasetPendingEndpoint"),
+              URL("${otbrBaseUrl(actionRequest.serviceInfo!!)}$otbrDatasetPendingEndpoint"),
               OtbrHttpClient.Verbs.PUT,
               jsonQuery.toString()
             )
           if (response.first.responseCode in OtbrHttpClient.okResponses) {
-            setActionDialogInfoWithMessage(actionRequest.type, "Success!")
+            setActionDialogInfoWithMessage(
+              actionRequest.type,
+              "Success! The border router will switch to these credentials in about 10 seconds."
+            )
           } else {
             setActionDialogInfoWithError(
               actionRequest.type,
-              "Error: responseCode [${response.first.responseCode}"
+              "Error: responseCode [${response.first.responseCode}] ${response.second}"
             )
           }
+        } catch (e: java.net.SocketTimeoutException) {
+          Timber.e(e, "OTBR PUT pending dataset timed out")
+          setActionDialogInfoWithError(
+            actionRequest.type,
+            "The border router did not respond in time. Check that it is reachable, then try again."
+          )
         } catch (e: Exception) {
+          Timber.e(e, "OTBR PUT pending dataset failed")
           setActionDialogInfoWithError(actionRequest.type, e.toString())
         }
       }

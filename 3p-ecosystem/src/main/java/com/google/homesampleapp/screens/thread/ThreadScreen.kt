@@ -193,13 +193,17 @@ internal fun ThreadRoute(
 
   // The IntentSender used to trigger the ThreadClient GPS activity.
   val threadClientIntentSender by threadViewModel.threadClientIntentSender.observeAsState()
-  if (threadClientIntentSender != null) {
-    Timber.d("threadClient: Launch GPS activity to get ThreadClient")
-    threadClientLauncher.launch(IntentSenderRequest.Builder(threadClientIntentSender!!).build())
-    // Reset IntentSender so we don't redo the launch on configuration change where data
-    // is reset in the fragment.
+  // Launch from an effect keyed on the IntentSender, not directly during composition.
+  // setThreadClientIntentSender(null) uses postValue (asynchronous), so launching during
+  // composition fired the consent activity twice; the second launch cancelled the first,
+  // which surfaced as "User denied request." without the user ever seeing the consent UI.
+  LaunchedEffect(threadClientIntentSender) {
+    val intentSender = threadClientIntentSender ?: return@LaunchedEffect
+    // Reset IntentSender so we don't redo the launch on configuration change.
     threadViewModel.setThreadClientIntentSender(null)
     threadViewModel.setActionDialogInfo(ActionType.None, ActionState.None)
+    Timber.d("threadClient: Launch GPS activity to get ThreadClient")
+    threadClientLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
   }
 
   LifecycleResumeEffect {
@@ -445,7 +449,8 @@ private fun WorkingDatasetSection(threadCredentialsInfo: ThreadCredentialsInfo) 
         Spacer(Modifier.padding(4.dp))
         if (threadCredentialsInfo.selectedThreadBorderRouterId != null) {
           Text(
-            text = "Selected Thread Border Router: ${threadCredentialsInfo.selectedThreadBorderRouterId}",
+            text = "Selected Thread Border Router: " +
+                BaseEncoding.base16().encode(threadCredentialsInfo.selectedThreadBorderRouterId),
             style = MaterialTheme.typography.bodyLarge,
           )
           Spacer(Modifier.padding(4.dp))
@@ -613,7 +618,11 @@ private fun OtbrActionDialog(
       }
     },
     confirmButton = {
-      if (!hasOtbrs) {
+      // Once the action has a result (or there's nothing to select), OK just closes the dialog.
+      if (!hasOtbrs ||
+        currentActionInfo.state == ActionState.Completed ||
+        currentActionInfo.state == ActionState.Error
+      ) {
         TextButton(
           onClick = {
             onThreadNetworkAction(
